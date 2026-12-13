@@ -23,8 +23,7 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         RateLimiter::for('application', function (Request $request) {
-            // ключ: IP + user-agent (чуть лучше, чем один IP)
-            $key = 'application:' . $request->ip() . ':' . substr((string) $request->userAgent(), 0, 80);
+            $key = 'application:ip:'.$request->ip();
 
             return [
                 // 10 запросов за 10 минут

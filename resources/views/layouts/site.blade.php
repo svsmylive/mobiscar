@@ -88,6 +88,7 @@
             <input
                 type="text"
                 name="name"
+                maxlength="80"
                 required
                 placeholder="Ваше имя"
                 class="outline-0 pt-[22px] pb-[19px] pl-[28px] text-[#686868] placeholder:text-[#686868] mb-[17px] lg:mb-[10px] w-full rounded-[10px] lg:text-[14px] lg:py-[14px] lg:pl-[15px] border border-[#363636] font-bebas font-normal not-italic text-[22px] leading-none tracking-[0.03em] placeholder:font-bebas placeholder:font-normal placeholder:not-italic placeholder:text-[22px] lg:placeholder:text-[14px] placeholder:leading-none placeholder:tracking-[0.03em]"
@@ -164,6 +165,7 @@
             <input
                 type="text"
                 name="name"
+                maxlength="80"
                 required
                 placeholder="Ваше имя"
                 class="outline-0 pt-[22px] pb-[19px] pl-[28px] text-[#686868] placeholder:text-[#686868] mb-[17px] lg:mb-[10px] w-full rounded-[10px] lg:text-[14px] lg:py-[14px] lg:pl-[15px] border border-[#363636] font-bebas font-normal not-italic text-[22px] leading-none tracking-[0.03em] placeholder:font-bebas placeholder:font-normal placeholder:not-italic placeholder:text-[22px] lg:placeholder:text-[14px] placeholder:leading-none placeholder:tracking-[0.03em]"
@@ -183,6 +185,7 @@
             <input
                 type="text"
                 name="activity_type"
+                maxlength="120"
                 required
                 placeholder="Вид деятельности"
                 class="outline-0 pt-[22px] pb-[19px] pl-[28px] mb-[17px] text-[#686868] placeholder:text-[#686868] lg:mb-[10px] w-full rounded-[10px] lg:text-[14px] lg:py-[14px] lg:pl-[15px] border border-[#363636] font-bebas font-normal not-italic text-[22px] leading-none tracking-[0.03em] placeholder:font-bebas placeholder:font-normal placeholder:not-italic placeholder:text-[22px] lg:placeholder:text-[14px] placeholder:leading-none placeholder:tracking-[0.03em]"
@@ -1006,6 +1009,7 @@
             input.addEventListener("input", () => {
                 let v = input.value.replace(/\D/g, "");
 
+                if (v.startsWith("8")) v = "7" + v.slice(1);
                 if (!v.startsWith("7")) v = "7" + v;
 
                 let r = "+7";
@@ -1114,6 +1118,11 @@
                     }
 
                     const data = await readJson(response);
+
+                    if (response.status === 429) {
+                        showPopup(data?.msg || "Слишком много заявок. Попробуйте позже.", false);
+                        return;
+                    }
 
                     if (!data || typeof data.success === "undefined") {
                         showPopup(

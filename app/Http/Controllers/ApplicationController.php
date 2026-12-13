@@ -4,16 +4,26 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class ApplicationController
 {
+    private const CONTACT_OR_LINE_BREAK = '~[\p{C}\p{Zl}\p{Zp}@＠]|://|www\.|[\p{L}\d]\.(?:[a-z]{2,}|рф|рус|москва)\b~iu';
+
     public function send(Request $request)
     {
         try {
+            // В этих полях ожидаем короткое описание без ссылок и контактов.
+            $plainText = [
+                'regex:/\p{L}/u',
+                'not_regex:'.self::CONTACT_OR_LINE_BREAK,
+            ];
+
             $data = $request->validate([
-                'name' => ['required', 'string', 'max:255'],
-                'phone' => ['required', 'string', 'max:64'],
+                'name' => ['bail', 'required', 'string', 'max:80', ...$plainText],
+                'phone' => ['bail', 'required', 'string', 'max:32', 'regex:/^\+?[0-9 ()-]+$/D'],
                 'context_type' => ['nullable', 'in:service,partner,general'],
                 'context_id' => ['nullable', 'integer'],
                 'context_title' => ['nullable', 'string', 'max:255'],
@@ -26,7 +36,12 @@ class ApplicationController
                 'utm_term' => ['nullable', 'string', 'max:255'],
                 'website' => ['nullable', 'string', 'max:255'],
                 'hp_time' => ['nullable', 'string', 'max:32'],
-                'activity_type' => ['nullable', 'sometimes', 'string'],
+                'activity_type' => ['bail', 'nullable', 'string', 'max:120', ...$plainText],
+            ], [
+                'name.*' => 'Укажите имя без ссылок и контактов, до 80 символов.',
+                'phone.*' => 'Введите корректный номер телефона.',
+                'activity_type.*' => 'Укажите вид деятельности без ссылок и контактов, до 120 символов.',
+                '*.*' => 'Проверьте данные формы и попробуйте снова.',
             ]);
 
             // 1) honeypot: если поле заполнено — бот
@@ -38,7 +53,7 @@ class ApplicationController
                 ]);
             }
 
-// 2) слишком быстрая отправка (менее 2 секунд) — почти всегда бот
+            // 2) слишком быстрая отправка (менее 2 секунд) — почти всегда бот
             $hpTime = (int)($data['hp_time'] ?? 0);
             if ($hpTime > 0) {
                 $elapsedMs = (int)(microtime(true) * 1000) - $hpTime;
@@ -52,6 +67,21 @@ class ApplicationController
             }
 
             $phoneNormalized = $this->normalizePhone($data['phone']);
+            if ($phoneNormalized === null) {
+                throw ValidationException::withMessages(['phone' => 'Введите корректный номер телефона.']);
+            }
+
+            // Посетитель не редактирует эти поля. Пропускаем подозрительные метки, сохраняя заявку.
+            foreach (['context_title', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'] as $field) {
+                if (preg_match(self::CONTACT_OR_LINE_BREAK, $data[$field] ?? '')) {
+                    unset($data[$field]);
+                }
+            }
+            foreach (['context_url', 'referrer'] as $field) {
+                if (! Str::isUrl($data[$field] ?? '', ['http', 'https'])) {
+                    unset($data[$field]);
+                }
+            }
 
             $type = $data['context_type'] ?? 'general';
             $typeLabel = match ($type) {
@@ -111,7 +141,7 @@ class ApplicationController
                 $lines[] = "🧩 <b>Что интересует:</b> " . e($title);
             }
 
-            if ($url) {
+            if ($url && parse_url($url, PHP_URL_HOST) === $request->getHost()) {
                 // Telegram понимает HTML-ссылки
                 $safeUrl = e($url);
                 $lines[] = "🔗 <b>Страница:</b> <a href=\"{$safeUrl}\">открыть</a>";
@@ -133,14 +163,29 @@ class ApplicationController
                 ], 500);
             }
 
-            $resp = Http::asForm()
-                ->timeout(10)
-                ->post("https://api.telegram.org/bot{$token}/sendMessage", [
-                    'chat_id' => $chatId,
-                    'text' => $msg,
-                    'parse_mode' => 'HTML',
-                    'disable_web_page_preview' => true,
-                ]);
+            // Учитываем и параллельные отправки, пока Telegram отвечает.
+            $phoneKey = 'application:phone:'.hash('sha256', $phoneNormalized);
+            if (RateLimiter::hit($phoneKey, 600) > 3) {
+                return response()->json([
+                    'success' => false,
+                    'msg' => 'Для этого номера уже оставлено несколько заявок. Попробуйте через 10 минут.',
+                ], 429);
+            }
+
+            try {
+                $resp = Http::asForm()
+                    ->timeout(10)
+                    ->post("https://api.telegram.org/bot{$token}/sendMessage", [
+                        'chat_id' => $chatId,
+                        'text' => $msg,
+                        'parse_mode' => 'HTML',
+                        'disable_web_page_preview' => true,
+                    ]);
+            } finally {
+                if (! isset($resp) || ! $resp->successful()) {
+                    RateLimiter::decrement($phoneKey, 600);
+                }
+            }
 
             if (!$resp->successful()) {
                 return response()->json([
@@ -153,6 +198,11 @@ class ApplicationController
                 'success' => true,
                 'msg' => 'Данные успешно отправлены, наш менеджер свяжется с вами в ближайшее время!',
             ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'success' => false,
+                'msg' => $e->validator->errors()->first(),
+            ], 422);
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
@@ -161,30 +211,15 @@ class ApplicationController
         }
     }
 
-    private function normalizePhone(string $raw): string
+    private function normalizePhone(string $raw): ?string
     {
-        $digits = preg_replace('/\D+/', '', $raw) ?? '';
-
-        if ($digits === '') {
-            return $raw;
+        $digits = preg_replace('/\D+/', '', $raw);
+        if (! preg_match('/^(?:[78][0-9]{10}|9[0-9]{9})$/', $digits)) {
+            return null;
         }
 
-        // 8XXXXXXXXXX -> 7XXXXXXXXXX
-        if (strlen($digits) === 11 && str_starts_with($digits, '8')) {
-            $digits = '7' . substr($digits, 1);
-        }
+        $number = substr($digits, -10);
 
-        // 9XXXXXXXXX -> 7 9XXXXXXXXX (если ввели без кода)
-        if (strlen($digits) === 10 && str_starts_with($digits, '9')) {
-            $digits = '7' . $digits;
-        }
-
-        // форматируем +7XXXXXXXXXX
-        if (strlen($digits) === 11 && str_starts_with($digits, '7')) {
-            return '+' . $digits;
-        }
-
-        // fallback
-        return $raw;
+        return preg_match('/^([0-9])\1{9}$/', $number) ? null : '+7'.$number;
     }
 }
