@@ -2,7 +2,10 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\ApplicationToken;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
@@ -35,40 +38,30 @@ class ApplicationController
                 'utm_content' => ['nullable', 'string', 'max:255'],
                 'utm_term' => ['nullable', 'string', 'max:255'],
                 'website' => ['nullable', 'string', 'max:255'],
-                'hp_time' => ['nullable', 'string', 'max:32'],
+                'consent' => ['accepted'],
                 'activity_type' => ['bail', 'nullable', 'string', 'max:120', ...$plainText],
             ], [
                 'name.*' => 'Укажите имя без ссылок и контактов, до 80 символов.',
+                'consent.*' => 'Подтвердите согласие с политикой конфиденциальности.',
                 'phone.*' => 'Введите корректный номер телефона.',
                 'activity_type.*' => 'Укажите вид деятельности без ссылок и контактов, до 120 символов.',
                 '*.*' => 'Проверьте данные формы и попробуйте снова.',
             ]);
 
-            // 1) honeypot: если поле заполнено — бот
-            if (!empty($data['website'])) {
-                // делаем вид, что всё ок (чтобы боты не учились)
-                return response()->json([
-                    'success' => true,
-                    'msg' => 'Данные успешно отправлены, наш менеджер свяжется с вами в ближайшее время!'
-                ]);
-            }
-
-            // 2) слишком быстрая отправка (менее 2 секунд) — почти всегда бот
-            $hpTime = (int)($data['hp_time'] ?? 0);
-            if ($hpTime > 0) {
-                $elapsedMs = (int)(microtime(true) * 1000) - $hpTime;
-
-                if ($elapsedMs < 2000) {
-                    return response()->json([
-                        'success' => true,
-                        'msg' => 'Данные успешно отправлены, наш менеджер свяжется с вами в ближайшее время!'
-                    ]);
-                }
+            if (isset($data['website'])) {
+                return $this->accepted();
             }
 
             $phoneNormalized = $this->normalizePhone($data['phone']);
             if ($phoneNormalized === null) {
                 throw ValidationException::withMessages(['phone' => 'Введите корректный номер телефона.']);
+            }
+
+            if (! ApplicationToken::consume($request->header('X-Application-Token'))) {
+                return response()->json([
+                    'success' => false,
+                    'msg' => 'Страница устарела. Обновите её и попробуйте снова.',
+                ], 419);
             }
 
             // Посетитель не редактирует эти поля. Пропускаем подозрительные метки, сохраняя заявку.
@@ -163,41 +156,28 @@ class ApplicationController
                 ], 500);
             }
 
-            // Учитываем и параллельные отправки, пока Telegram отвечает.
             $phoneKey = 'application:phone:'.hash('sha256', $phoneNormalized);
-            if (RateLimiter::hit($phoneKey, 600) > 3) {
+            // Смена имени, страницы или UTM не делает общую заявку новой.
+            $purpose = match (true) {
+                ! empty($activityType) => 'join',
+                $type === 'general' => 'general',
+                default => $type.':'.(int) ($data['context_id'] ?? 0),
+            };
+
+            // Пока Telegram отвечает, параллельный запрос не должен уйти второй раз.
+            $lock = Cache::lock($phoneKey.':sending', 30);
+            if (! $lock->get()) {
                 return response()->json([
                     'success' => false,
-                    'msg' => 'Для этого номера уже оставлено несколько заявок. Попробуйте через 10 минут.',
+                    'msg' => 'Заявка уже отправляется. Дождитесь ответа.',
                 ], 429);
             }
 
             try {
-                $resp = Http::asForm()
-                    ->timeout(10)
-                    ->post("https://api.telegram.org/bot{$token}/sendMessage", [
-                        'chat_id' => $chatId,
-                        'text' => $msg,
-                        'parse_mode' => 'HTML',
-                        'disable_web_page_preview' => true,
-                    ]);
+                return $this->deliver($phoneKey, $purpose, $token, $chatId, $msg);
             } finally {
-                if (! isset($resp) || ! $resp->successful()) {
-                    RateLimiter::decrement($phoneKey, 600);
-                }
+                $lock->release();
             }
-
-            if (!$resp->successful()) {
-                return response()->json([
-                    'success' => false,
-                    'msg' => 'Не удалось отправить заявку. Попробуйте позже.',
-                ], 500);
-            }
-
-            return response()->json([
-                'success' => true,
-                'msg' => 'Данные успешно отправлены, наш менеджер свяжется с вами в ближайшее время!',
-            ]);
         } catch (ValidationException $e) {
             return response()->json([
                 'success' => false,
@@ -209,6 +189,50 @@ class ApplicationController
                 'msg' => 'Внутренняя ошибка, попробуй отправить данные позже!',
             ], 500);
         }
+    }
+
+    private function deliver(string $phoneKey, string $purpose, string $token, string $chatId, string $msg): JsonResponse
+    {
+        $sentKey = $phoneKey.':sent:'.$purpose;
+        if (Cache::has($sentKey)) {
+            return $this->accepted();
+        }
+
+        if (RateLimiter::tooManyAttempts($phoneKey, 3)) {
+            return response()->json([
+                'success' => false,
+                'msg' => 'Для этого номера уже оставлено несколько заявок. Попробуйте через 10 минут.',
+            ], 429);
+        }
+
+        $resp = Http::asForm()
+            ->timeout(10)
+            ->post("https://api.telegram.org/bot{$token}/sendMessage", [
+                'chat_id' => $chatId,
+                'text' => $msg,
+                'parse_mode' => 'HTML',
+                'disable_web_page_preview' => true,
+            ]);
+
+        if (! $resp->successful() || $resp->json('ok') !== true) {
+            return response()->json([
+                'success' => false,
+                'msg' => 'Не удалось отправить заявку. Попробуйте позже.',
+            ], 500);
+        }
+
+        Cache::put($sentKey, true, now()->addDay());
+        RateLimiter::hit($phoneKey, 600);
+
+        return $this->accepted();
+    }
+
+    private function accepted(): JsonResponse
+    {
+        return response()->json([
+            'success' => true,
+            'msg' => 'Данные успешно отправлены, наш менеджер свяжется с вами в ближайшее время!',
+        ]);
     }
 
     private function normalizePhone(string $raw): ?string

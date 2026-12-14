@@ -84,7 +84,6 @@
                 style="position:absolute;left:-9999px;top:-9999px;height:1px;width:1px;opacity:0;"
             />
 
-            <input type="hidden" name="hp_time" id="hp_time" value="">
             <input
                 type="text"
                 name="name"
@@ -114,7 +113,7 @@
             <input type="hidden" name="utm_term" id="utm_term" value="">
 
             <div class="flex gap-[16px] mb-[44px] w-full justify-start lg:mb-[26px]">
-                <input required id="privacy-checkbox" type="checkbox" class="checkbox-custom"/>
+                <input required id="privacy-checkbox" autocomplete="off" type="checkbox" class="checkbox-custom"/>
                 <p
                     class="font-raleway text-[#686868] font-normal not-italic text-[12px] leading-none tracking-[0.05em] lg:text-[10px] max-w-[429] lg:max-w-[200px]"
                 >
@@ -159,7 +158,6 @@
                 style="position:absolute;left:-9999px;top:-9999px;height:1px;width:1px;opacity:0;"
             />
 
-            <input type="hidden" name="hp_time" class="hp-time" value="">
             <input type="hidden" name="context_type" value="partner">
 
             <input
@@ -194,6 +192,7 @@
             <div class="flex gap-[16px] mb-[44px] w-full justify-start lg:mb-[26px]">
                 <input
                     id="partner-privacy-checkbox"
+                    autocomplete="off"
                     required
                     type="checkbox"
                     class="checkbox-custom"
@@ -912,13 +911,7 @@
 
         // маркетинг
         fillMarketingFields();
-        setHpTime();
     });
-
-    function setHpTime() {
-        const el = document.getElementById('hp_time');
-        if (el) el.value = String(Date.now());
-    }
 
     // Защита хостинга (Beget) отдаёт POST-запросам 405 Not Allowed, если нет cookie beget=begetok.
     // Её ставит JS-заглушка хостинга, но iOS Safari (ITP) обрезает срок жизни такой cookie
@@ -952,7 +945,6 @@
     }
 
     document.addEventListener("DOMContentLoaded", () => {
-        setHpTime();
         const popup = document.getElementById("app-popup");
 
         const requestModal = document.getElementById("requestModal");
@@ -1028,12 +1020,13 @@
             return phone.replace(/\D/g, "").length === 11;
         }
 
-        function send(form, fd) {
+        function send(form, fd, token) {
             return fetch(form.action, {
                 method: "POST",
                 body: fd,
                 credentials: "same-origin",
                 headers: {
+                    "X-Application-Token": token,
                     "X-Requested-With": "XMLHttpRequest",
                     "Accept": "application/json"
                 }
@@ -1049,28 +1042,39 @@
             }
         }
 
-        async function refreshCsrfToken(form, fd) {
+        async function prepareSubmission() {
             try {
                 const response = await fetch("{{ route('csrf.token') }}", {
                     credentials: "same-origin",
+                    cache: "no-store",
                     headers: {
                         "X-Requested-With": "XMLHttpRequest",
                         "Accept": "application/json"
                     }
                 });
-
                 const data = await readJson(response);
+                if (!response.ok || !data?.token || !data.application_token) return null;
 
-                if (!data || !data.token) return false;
-
-                const field = form.querySelector('input[name="_token"]');
-                if (field) field.value = data.token;
-                fd.set("_token", data.token);
-
-                return true;
-            } catch (e) {
-                return false;
+                // При автозаполнении дождёмся минимального интервала без повторного клика.
+                await new Promise(resolve => setTimeout(resolve, data.delay_ms));
+                return data;
+            } catch {
+                return null;
             }
+        }
+
+        async function submitApplication(form, fd, prepared) {
+            const tokens = await prepared || await prepareSubmission();
+            if (!tokens) throw new Error("Не удалось подготовить форму");
+
+            fd.set("_token", tokens.token);
+            let response = await send(form, fd, tokens.application_token);
+            if (response.status === 405) {
+                setBegetCookie();
+                response = await send(form, fd, tokens.application_token);
+            }
+
+            return response;
         }
 
         function initForm(form, modal) {
@@ -1078,19 +1082,28 @@
 
             const phoneInput = form.querySelector('input[name="phone"]');
             const checkbox = form.querySelector('input[type="checkbox"]');
-            const hpTime = form.querySelector('input[name="hp_time"]');
-
-            if (hpTime) {
-                hpTime.value = String(Date.now());
-            }
+            const submitButton = form.querySelector('button[type="submit"]');
+            let prepared = null;
+            let consentConfirmed = false;
 
             maskPhone(phoneInput);
 
+            form.addEventListener("focusin", () => {
+                if (!prepared) prepared = prepareSubmission();
+            });
+
+            // Клик мышью, касание и пробел на клавиатуре поддерживаются браузером.
+            checkbox.addEventListener("click", event => {
+                consentConfirmed = event.isTrusted && checkbox.checked;
+            });
+
             form.addEventListener("submit", async (e) => {
                 e.preventDefault();
+                if (submitButton.disabled) return;
 
-                if (checkbox && !checkbox.checked) {
-                    showPopup("Вы должны согласиться с политикой!", false);
+                if (!checkbox.checked || !consentConfirmed) {
+                    checkbox.checked = false;
+                    showPopup("Подтвердите согласие с политикой конфиденциальности.", false);
                     return;
                 }
 
@@ -1102,19 +1115,15 @@
                 const fd = new FormData(form);
                 fd.set("phone", phoneInput.value.replace(/\D/g, ""));
 
+                fd.set("consent", "1");
+                submitButton.disabled = true;
+
                 try {
-                    let response = await send(form, fd);
+                    let response = await submitApplication(form, fd, prepared);
 
-                    // 405 отдаёт не Laravel, а анти-бот хостинга: cookie потерялась — ставим её и повторяем.
-                    if (response.status === 405) {
-                        setBegetCookie();
-                        response = await send(form, fd);
-                    }
-
-                    // 419 — истёкшая сессия (вкладка провисела дольше SESSION_LIFETIME):
-                    // берём свежий CSRF-токен и повторяем отправку.
-                    if (response.status === 419 && await refreshCsrfToken(form, fd)) {
-                        response = await send(form, fd);
+                    // После долгого простоя вкладки обновляем сессию и одноразовый токен.
+                    if (response.status === 419) {
+                        response = await submitApplication(form, fd, null);
                     }
 
                     const data = await readJson(response);
@@ -1138,16 +1147,15 @@
 
                     if (data.success) {
                         form.reset();
-
-                        if (hpTime) {
-                            hpTime.value = String(Date.now());
-                        }
-
+                        consentConfirmed = false;
                         closeModal(modal);
                     }
                 } catch (error) {
                     console.error(error);
                     showPopup("Ошибка отправки. Попробуйте позже.", false);
+                } finally {
+                    prepared = null;
+                    submitButton.disabled = false;
                 }
             });
         }

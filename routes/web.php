@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\ApplicationController;
 use App\Http\Controllers\PageController;
+use App\Support\ApplicationToken;
 use Illuminate\Support\Facades\Route;
 
 Route::get('', [PageController::class, 'index'])->name('index');
@@ -15,11 +16,14 @@ Route::post('application', [ApplicationController::class, 'send'])->middleware('
 );
 Route::get('/services/{slug}', [PageController::class, 'serviceBySlug'])->name('service_by_slug');
 
-// Свежий CSRF-токен для форм на странице, которая долго провисела открытой
-// (типично для мобильных: вкладка в фоне дольше SESSION_LIFETIME -> 419).
+// Обновляем оба токена вместе, в том числе после истечения мобильной сессии.
 Route::get('csrf-token', function () {
-    return response()->json(['token' => csrf_token()]);
-})->name('csrf.token');
+    return response()->json([
+        'token' => csrf_token(),
+        'application_token' => ApplicationToken::issue(),
+        'delay_ms' => ApplicationToken::MIN_DELAY_MS,
+    ])->header('Cache-Control', 'private, no-store');
+})->middleware('throttle:30,1')->name('csrf.token');
 
 Route::fallback(function () {
     return view('404');
